@@ -45,15 +45,11 @@ class LLaDAWrapper(BaseModel):
 
     def _load_model(self) -> None:
         """Load LLaDA model from HuggingFace."""
-        try:
-            self._load_from_huggingface()
-        except Exception as e:
-            logger.warning(f"HuggingFace load failed: {e}. Using custom implementation...")
-            self._load_custom()
+        self._load_from_huggingface()
 
     def _load_from_huggingface(self) -> None:
         """Load LLaDA from HuggingFace."""
-        from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+        from transformers import AutoModel, AutoTokenizer, BitsAndBytesConfig
 
         self.tokenizer = AutoTokenizer.from_pretrained(
             self.model_config.hf_model_id,
@@ -62,13 +58,6 @@ class LLaDAWrapper(BaseModel):
 
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
-
-        # Find or set mask token
-        if hasattr(self.tokenizer, 'mask_token_id') and self.tokenizer.mask_token_id is not None:
-            self.mask_token_id = self.tokenizer.mask_token_id
-        else:
-            # LLaDA uses a special mask token ID (typically 128256 for its tokenizer)
-            self.mask_token_id = 128256
 
         model_kwargs = {
             "device_map": "auto",
@@ -83,61 +72,14 @@ class LLaDAWrapper(BaseModel):
         else:
             model_kwargs["torch_dtype"] = self.dtype
 
-        self.model = AutoModelForCausalLM.from_pretrained(
+        self.model = AutoModel.from_pretrained(
             self.model_config.hf_model_id, **model_kwargs,
         )
+        self.mask_token_id = self.model.config.mask_token_id
+        if not 0 <= self.mask_token_id < self.model.config.vocab_size:
+            raise ValueError("LLaDA checkpoint declares a mask token outside its vocabulary")
         self.model.eval()
         logger.info(f"LLaDA loaded from HuggingFace")
-
-    def _load_custom(self) -> None:
-        """Load a simplified LLaDA-style model."""
-        from transformers import AutoTokenizer
-        import torch.nn as nn
-
-        self.tokenizer = AutoTokenizer.from_pretrained("gpt2")
-        if self.tokenizer.pad_token is None:
-            self.tokenizer.pad_token = self.tokenizer.eos_token
-
-        # Add mask token
-        self.tokenizer.add_special_tokens({"mask_token": "[MASK]"})
-        self.mask_token_id = self.tokenizer.mask_token_id
-
-        class SimpleLLaDA(nn.Module):
-            """Simplified LLaDA: transformer with bidirectional attention for mask prediction."""
-
-            def __init__(self, vocab_size, d_model=512, nhead=8, num_layers=6, max_seq_len=1024):
-                super().__init__()
-                self.embedding = nn.Embedding(vocab_size, d_model)
-                self.pos_embedding = nn.Embedding(max_seq_len, d_model)
-                encoder_layer = nn.TransformerEncoderLayer(
-                    d_model=d_model, nhead=nhead, dim_feedforward=d_model * 4,
-                    batch_first=True, activation="gelu",
-                )
-                self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
-                self.output_head = nn.Linear(d_model, vocab_size)
-                self.layer_norm = nn.LayerNorm(d_model)
-
-            def forward(self, input_ids, **kwargs):
-                batch_size, seq_len = input_ids.shape
-                token_emb = self.embedding(input_ids)
-                pos_ids = torch.arange(seq_len, device=input_ids.device).unsqueeze(0).expand(batch_size, -1)
-                pos_emb = self.pos_embedding(pos_ids)
-                hidden = self.layer_norm(token_emb + pos_emb)
-                hidden = self.transformer(hidden)
-                logits = self.output_head(hidden)
-
-                class Output:
-                    pass
-
-                out = Output()
-                out.logits = logits
-                return out
-
-        self.model = SimpleLLaDA(vocab_size=len(self.tokenizer))
-        if torch.cuda.is_available():
-            self.model = self.model.to(self.device)
-        self.model.eval()
-        logger.info("LLaDA loaded with custom implementation")
 
     def generate(
         self, prompts: List[str], max_new_tokens: int = 256,
@@ -169,10 +111,13 @@ class LLaDAWrapper(BaseModel):
 
             # Initialize generation tokens as all [MASK]
             gen_len = min(max_new_tokens, self.model_config.max_context_length - prompt_len)
+            if gen_len < 1:
+                raise ValueError("LLaDA prompt exhausts the configured context window")
             mask_ids = [self.mask_token_id] * gen_len
 
             # Full sequence: prompt + masks
-            current_ids = torch.tensor([prompt_ids + mask_ids], device=self.device if torch.cuda.is_available() else "cpu")
+            input_device = self.model.get_input_embeddings().weight.device
+            current_ids = torch.tensor([prompt_ids + mask_ids], device=input_device)
 
             # Track which positions are still masked
             is_masked = torch.zeros(current_ids.shape[1], dtype=torch.bool, device=current_ids.device)
@@ -196,8 +141,9 @@ class LLaDAWrapper(BaseModel):
                     break
 
                 # Get predictions and confidence for masked positions
-                masked_logits = logits[masked_positions]  # [num_masked, vocab_size]
+                masked_logits = logits[masked_positions.to(logits.device)]
                 masked_logits = masked_logits / max(temperature, 1e-6)
+                masked_logits[:, self.mask_token_id] = -torch.inf
                 probs = F.softmax(masked_logits, dim=-1)
 
                 if do_sample:
@@ -214,10 +160,10 @@ class LLaDAWrapper(BaseModel):
                     num_to_unmask = len(masked_positions)  # Unmask all remaining on last step
 
                 _, top_indices = confidence.topk(num_to_unmask)
-                positions_to_unmask = masked_positions[top_indices]
+                positions_to_unmask = masked_positions[top_indices.to(current_ids.device)]
 
                 # Update token IDs and mask
-                current_ids[0, positions_to_unmask] = predicted_ids[top_indices]
+                current_ids[0, positions_to_unmask] = predicted_ids[top_indices].to(current_ids.device)
                 is_masked[positions_to_unmask] = False
 
             # Decode only the generated portion

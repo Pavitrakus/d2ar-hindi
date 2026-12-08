@@ -6,10 +6,34 @@ from HuggingFace for all tasks in the experiment matrix.
 """
 
 import json
+import tarfile
+from itertools import islice
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from loguru import logger
+
+
+def _load_hindi_xlsum(config, split, num_samples, cache_dir):
+    """Read the upstream JSONL split from its pinned archive."""
+    from huggingface_hub import hf_hub_download
+
+    split_suffix = {"train": "train", "validation": "val", "test": "test"}[split]
+    path = hf_hub_download(
+        repo_id=config.hf_dataset_id,
+        filename="data/hindi_XLSum_v2.0.tar.bz2",
+        repo_type="dataset",
+        revision=config.hf_dataset_revision,
+        cache_dir=cache_dir,
+    )
+    member_name = f"hindi_{split_suffix}.jsonl"
+    with tarfile.open(path, "r:bz2") as archive:
+        members = [member for member in archive.getmembers()
+                   if member.isfile() and Path(member.name).name == member_name]
+        if len(members) != 1:
+            raise ValueError(f"Expected one {member_name} in the XL-Sum archive")
+        with archive.extractfile(members[0]) as file:
+            return [json.loads(row) for row in islice(file, num_samples or None)]
 
 
 def load_dataset_for_task(
@@ -17,6 +41,8 @@ def load_dataset_for_task(
     split: str = "test",
     num_samples: Optional[int] = 200,
     cache_dir: Optional[str] = None,
+    *,
+    allow_sample_data: bool = False,
 ) -> Tuple[List[str], List[str]]:
     """
     Load dataset for a specific task.
@@ -27,6 +53,7 @@ def load_dataset_for_task(
         split: Dataset split ('train', 'validation', 'test')
         num_samples: Maximum number of samples (None for all)
         cache_dir: Directory to cache downloaded datasets
+        allow_sample_data: Permit built-in fixtures for development only
 
     Returns:
         Tuple of (inputs, targets) as string lists
@@ -40,18 +67,17 @@ def load_dataset_for_task(
     logger.info(f"Loading dataset: {config.hf_dataset_id} (split={split}, n={num_samples})")
 
     try:
-        from datasets import load_dataset
+        if task == TaskName.HINDI_SUMMARY:
+            dataset = _load_hindi_xlsum(config, split, num_samples, cache_dir)
+        else:
+            from datasets import load_dataset
 
-        ds_kwargs = {"split": split}
-        if cache_dir:
-            ds_kwargs["cache_dir"] = cache_dir
-        if config.hf_dataset_config:
-            ds_kwargs["name"] = config.hf_dataset_config
-
-        dataset = load_dataset(config.hf_dataset_id, **ds_kwargs)
-
-        if num_samples and len(dataset) > num_samples:
-            dataset = dataset.select(range(num_samples))
+            dataset = load_dataset(
+                config.hf_dataset_id, name=config.hf_dataset_config, split=split,
+                cache_dir=cache_dir, revision=config.hf_dataset_revision,
+            )
+            if num_samples and len(dataset) > num_samples:
+                dataset = dataset.select(range(num_samples))
 
         inputs = []
         targets = []
@@ -88,10 +114,16 @@ def load_dataset_for_task(
                     else:
                         targets.append(str(label))
 
+        if len(inputs) != len(dataset) or not inputs:
+            raise ValueError(f"Mapped {len(inputs)} of {len(dataset)} dataset rows to input and target")
+        if any(not source.strip() or not target.strip() for source, target in zip(inputs, targets)):
+            raise ValueError("Dataset contains an empty input or target")
         logger.success(f"Loaded {len(inputs)} samples for {task_name}")
         return inputs, targets
 
     except Exception as e:
+        if not allow_sample_data:
+            raise
         logger.warning(f"Failed to load from HuggingFace: {e}. Using sample data.")
         return _get_sample_data(task_name, num_samples or 10)
 

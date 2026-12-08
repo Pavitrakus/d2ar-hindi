@@ -22,6 +22,7 @@ class ModelType(str, Enum):
     """Category of language model."""
     DIFFUSION = "diffusion"
     AUTOREGRESSIVE = "autoregressive"
+    MASKED_ENCODER = "masked_encoder"
 
 
 class ModelName(str, Enum):
@@ -40,6 +41,8 @@ class ModelName(str, Enum):
     @property
     def model_type(self) -> ModelType:
         """Return the model category."""
+        if self == self.BERT:
+            return ModelType.MASKED_ENCODER
         diffusion_models = {self.SEDD, self.LLADA, self.D3PM, self.DIFFUSELM}
         return ModelType.DIFFUSION if self in diffusion_models else ModelType.AUTOREGRESSIVE
 
@@ -181,9 +184,6 @@ class ProjectConfig:
     # HuggingFace
     hf_token: Optional[str] = field(default_factory=lambda: os.getenv("HF_TOKEN"))
     hf_cache_dir: Optional[str] = field(default_factory=lambda: os.getenv("HF_HOME"))
-
-    # Server (IIT Kanpur)
-    server_data_dir: str = "/data/debkanta"
 
     # Global settings
     default_seed: int = 42

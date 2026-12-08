@@ -24,6 +24,7 @@ class TaskConfig:
     # Dataset
     hf_dataset_id: str
     hf_dataset_config: Optional[str] = None
+    hf_dataset_revision: Optional[str] = None
     hf_dataset_split_train: str = "train"
     hf_dataset_split_test: str = "test"
     hf_dataset_split_validation: Optional[str] = "validation"
@@ -77,6 +78,7 @@ TASK_CONFIGS: Dict[TaskName, TaskConfig] = {
 
         # Dataset: IIT Bombay English-Hindi Parallel Corpus
         hf_dataset_id="cfilt/iitb-english-hindi",
+        hf_dataset_revision="321516f50bdcc1214fa75164c545478976ed84bd",
         hf_dataset_split_train="train",
         hf_dataset_split_test="test",
         hf_dataset_split_validation="validation",
@@ -156,6 +158,7 @@ TASK_CONFIGS: Dict[TaskName, TaskConfig] = {
         # Dataset: Hindi text summarization
         hf_dataset_id="csebuetnlp/xlsum",
         hf_dataset_config="hindi",
+        hf_dataset_revision="30fece425f9a3866e04321773ca7a80056d55ca6",
         hf_dataset_split_train="train",
         hf_dataset_split_test="test",
         hf_dataset_split_validation="validation",

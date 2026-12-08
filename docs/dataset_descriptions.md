@@ -1,59 +1,12 @@
-# Dataset Documentation
+# Datasets and task interfaces
 
-## 1. IIT Bombay English-Hindi Parallel Corpus
+| Resource | Task | Interface in D2AR |
+| --- | --- | --- |
+| [IIT Bombay English–Hindi Parallel Corpus](https://aclanthology.org/L18-1548/) | English-to-Hindi translation | The generation runner requests the `test` split of [`cfilt/iitb-english-hindi`](https://huggingface.co/datasets/cfilt/iitb-english-hindi) and extracts English and Hindi text from the `translation` field. |
+| [XL-Sum](https://aclanthology.org/2021.findings-acl.413/) | Hindi news summarization | The runner reads `hindi_test.jsonl` from the pinned archive in [`csebuetnlp/xlsum`](https://huggingface.co/datasets/csebuetnlp/xlsum) and extracts `text` and `summary`. |
+| [Hindi Legal Documents Corpus](https://aclanthology.org/2022.findings-acl.278/) | Hindi bail outcome classification | The [official release](https://github.com/Exploration-Lab/HLDC) documents a bail-prediction resource. A verified adapter and label mapping are needed before enabling the task in D2AR. |
+| [IndianBailJudgments-1200](https://arxiv.org/abs/2507.02506) | Potential resource for bail research | This is a separate resource about bail orders. The legacy configuration lists it as an alternative, while the loader follows the primary dataset only. |
 
-- **Source:** CFILT Lab, IIT Bombay
-- **HuggingFace:** `cfilt/iitb-english-hindi`
-- **Size:** ~1.49 million sentence pairs
-- **Description:** Parallel corpus of English-Hindi sentence pairs collected from various sources including news, Wikipedia, and government documents.
-- **Usage:** English→Hindi translation task
-- **License:** CC-BY-4.0
+The proposed case-disposition task requires a documented source for its three labels (convicted, acquitted, and remanded). Bail status supplies a different target. The current runner gates both legal tasks.
 
-## 2. XL-Sum Hindi
-
-- **Source:** BBC Hindi, crawled by researchers
-- **HuggingFace:** `csebuetnlp/xlsum` (config: `hindi`)
-- **Size:** ~12,000 articles with summaries
-- **Description:** News articles in Hindi with professionally written summaries
-- **Usage:** Hindi text summarization task
-- **License:** CC-BY-NC-SA-4.0
-
-## 3. HLDC (Hindi Legal Documents Corpus)
-
-- **Source:** Exploration Lab, IIT Kanpur
-- **HuggingFace:** `Exploration-Lab/HLDC`
-- **Size:** 900,000+ legal documents
-- **Description:** Hindi legal documents from district courts in Uttar Pradesh, annotated for bail prediction
-- **Usage:** Bail prediction + judge verdict prediction
-- **License:** Research use only
-- **Paper:** Kapoor et al. (2022)
-
-## 4. IndianBailJudgments-1200
-
-- **Source:** Sneha Deshmukh et al.
-- **HuggingFace:** `SnehaDeshmukh/IndianBailJudgments-1200`
-- **Size:** 1,200 annotated bail judgments
-- **Description:** 20+ structured attributes per case including bail outcome, IPC sections, crime type
-- **Usage:** Supplementary data for verdict prediction
-- **License:** Research use only
-
-## 5. Alternative Datasets
-
-| Dataset | Usage | HuggingFace ID |
-|---------|-------|----------------|
-| Samanantar | Translation (backup) | `ai4bharat/samanantar` |
-| OPUS-100 | Translation (backup) | `Helsinki-NLP/opus-100` |
-| IL-TUR | Legal NLP | `Exploration-Lab/IL-TUR` |
-| Varta | Summarization (backup) | `rahular/varta` |
-
-## Data Access Instructions
-
-```bash
-# Install datasets library
-pip install datasets
-
-# Download a specific dataset
-python -c "from datasets import load_dataset; ds = load_dataset('cfilt/iitb-english-hindi', split='test[:100]'); print(ds)"
-```
-
-For the HLDC dataset, you may need to accept the license on HuggingFace before downloading.
+The generation runner uses the first requested rows in the upstream split order. This selection is a pilot convenience sample. Maintain an example manifest and verify current terms on the upstream dataset pages before redistribution. For legal evaluation, establish that test inputs exclude outcome-bearing passages and near-duplicate documents from any adaptation pool. Keep court text and identifiers out of public artifacts unless the release has an explicit basis for including them.

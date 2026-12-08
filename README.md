@@ -2,6 +2,8 @@
 
 D2AR is a research prototype for comparing how diffusion and autoregressive language models handle Hindi translation, summarization, and proposed legal-document tasks. The protocol tracks the data split, prompt, checkpoint, and scoring method that each comparison depends on.
 
+[Read the illustrated technical report (PDF)](https://pavitrakus.github.io/d2ar-hindi/D2AR-technical-report.pdf) · [View the PDF on GitHub](docs/D2AR-technical-report.pdf)
+
 **Project status.** The repository contains the evaluation design and implementation. The audit found no saved predictions or metrics in the repository history, GitHub releases, or Actions artifacts. The project currently reports implementation findings. [Read the audit and evidence inventory](docs/research_document.md).
 
 ## Evaluation scope

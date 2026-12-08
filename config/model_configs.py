@@ -234,9 +234,9 @@ MODEL_CONFIGS: Dict[ModelName, ModelConfig] = {
 
     ModelName.BERT: ModelConfig(
         name=ModelName.BERT,
-        model_type=ModelType.MASKED_ENCODER,
+        model_type=ModelType.AUTOREGRESSIVE,
         display_name="IndicBERTv2 (AI4Bharat)",
-        paper_title="Towards Leaving No Indic Language Behind: Building Monolingual Corpora, Benchmark and Models for Indic Languages",
+        paper_title="IndicNLPSuite: Monolingual Corpora, Evaluation Benchmarks and Pre-trained Models for Indian Languages",
         paper_year=2023,
         hf_model_id="ai4bharat/IndicBERTv2-MLM-Sam-TLM",
         architecture="masked_lm",

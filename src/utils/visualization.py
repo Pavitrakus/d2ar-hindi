@@ -278,13 +278,13 @@ def plot_pipeline_progression(
 
     setup_style()
 
-    steps = list(dict.fromkeys(step for scores in results.values() for step in scores))
+    steps = ["zero_shot", "few_shot", "fine_tuning", "rag", "agentic"]
     step_labels = [STEP_SHORT_NAMES.get(s, s) for s in steps]
 
     fig, ax = plt.subplots(figsize=(12, 7))
 
     for model, step_scores in results.items():
-        scores = [step_scores.get(s, float("nan")) for s in steps]
+        scores = [step_scores.get(s, 0) for s in steps]
         color = MODEL_COLORS.get(model, "#999999")
         linestyle = "--" if model in ["SEDD", "LLaDA", "D3PM", "DiffuseLM"] else "-"
         ax.plot(step_labels, scores, "o-", label=model, color=color,

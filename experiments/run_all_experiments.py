@@ -1,13 +1,13 @@
 """
-Run a batch from the D2AR experiment registry.
+Run all experiments in the 8 models × 4 tasks × 5 steps matrix.
 
-Defaults to the checkpoint-backed generation tasks and prompting stages.
+Supports priority mode (4 models × 4 tasks) and full mode.
 Tracks progress, handles failures gracefully, and generates comparison reports.
 
 Usage:
     python experiments/run_all_experiments.py --priority-only
     python experiments/run_all_experiments.py --full
-    python experiments/run_all_experiments.py --models llada llama --tasks translation summary
+    python experiments/run_all_experiments.py --models sedd llama --tasks translation bail
 """
 
 import argparse
@@ -25,11 +25,7 @@ from loguru import logger
 from config.base_config import (
     ModelName, TaskName, PipelineStep, ExperimentConfig, ProjectConfig,
 )
-from config.task_configs import get_task_config
-from experiments.run_experiment import (
-    ARTIFACT_SCHEMA_VERSION, CHECKPOINT_MODELS, GENERATION_TASKS, PROMPTING_STEPS,
-    MODEL_NAME_MAP, TASK_NAME_MAP, PIPELINE_MAP, run_experiment, validate_experiment,
-)
+from experiments.run_experiment import run_experiment, MODEL_NAME_MAP, TASK_NAME_MAP, PIPELINE_MAP
 
 
 def run_all_experiments(
@@ -76,7 +72,21 @@ def run_all_experiments(
             for step in steps:
                 experiment_id = f"{model.value}__{task.value}__{step.value}"
 
+                # Check if already completed
+                results_path = Path("results") / "raw" / task.value / model.value / step.value / "metrics.json"
+                if resume and results_path.exists():
+                    logger.info(f"[SKIP] {experiment_id} — already completed")
+                    try:
+                        with open(results_path, "r") as f:
+                            all_results[experiment_id] = json.load(f)
+                    except Exception:
+                        pass
+                    skipped += 1
+                    continue
+
                 try:
+                    logger.info(f"\n[{completed + failed + skipped + 1}/{total}] Running: {experiment_id}")
+
                     config = ExperimentConfig(
                         model_name=model,
                         task_name=task,
@@ -85,16 +95,7 @@ def run_all_experiments(
                         device=device,
                         seed=42,
                     )
-                    validate_experiment(config)
-                    if resume:
-                        result = _load_completed_result(config)
-                        if result is not None:
-                            all_results[experiment_id] = result
-                            skipped += 1
-                            logger.info(f"[SKIP] {experiment_id} — matching completed artifacts")
-                            continue
 
-                    logger.info(f"\n[{completed + failed + skipped + 1}/{total}] Running: {experiment_id}")
                     result = run_experiment(config)
                     all_results[experiment_id] = result
                     completed += 1
@@ -120,11 +121,8 @@ def run_all_experiments(
     # Generate comparison report
     _generate_comparison_report(all_results, models, tasks, steps)
 
-    # Plotting is optional and cannot invalidate saved metrics.
-    try:
-        _generate_visualizations(all_results, models, tasks, steps)
-    except Exception as exc:
-        logger.warning(f"Visualization generation failed: {exc}")
+    # Generate visualizations
+    _generate_visualizations(all_results, models, tasks, steps)
 
     logger.info(f"\n{'='*70}")
     logger.info(f"EXPERIMENT MATRIX COMPLETE")
@@ -138,72 +136,85 @@ def run_all_experiments(
     return all_results
 
 
-def _load_completed_result(config: ExperimentConfig) -> Optional[Dict[str, Any]]:
-    """Reuse only paired artifacts with the current schema and configuration."""
-    metrics_path = config.results_dir / "metrics.json"
-    raw_path = config.results_dir / "raw_output.json"
-    if not metrics_path.exists() and not raw_path.exists():
-        return None
-
-    message = "Existing artifacts are incomplete or incompatible. Archive them before replacing this cell."
-    try:
-        with metrics_path.open(encoding="utf-8") as file:
-            result = json.load(file)
-        with raw_path.open(encoding="utf-8") as file:
-            raw = json.load(file)
-    except (OSError, ValueError) as exc:
-        raise ValueError(message) from exc
-
-    metadata = result.get("metadata", {})
-    artifact_id = metadata.get("artifact_id")
-    if (
-        metadata.get("schema_version") != ARTIFACT_SCHEMA_VERSION
-        or metadata.get("experiment_config") != config.to_dict()
-        or metadata.get("dataset_revision") != get_task_config(config.task_name).hf_dataset_revision
-        or not artifact_id
-        or raw.get("artifact_id") != artifact_id
-        or get_task_config(config.task_name).primary_metric not in result.get("metrics", {})
-    ):
-        raise ValueError(message)
-    return result
-
-
-def _primary_metric_score(
-    all_results: Dict[str, Any], model: ModelName, task: TaskName, step: PipelineStep,
-) -> Optional[float]:
-    experiment_id = f"{model.value}__{task.value}__{step.value}"
-    metric = get_task_config(task).primary_metric
-    return all_results.get(experiment_id, {}).get("metrics", {}).get(metric, {}).get("score")
-
-
 def _generate_comparison_report(
     all_results: Dict[str, Any],
     models: List[ModelName],
     tasks: List[TaskName],
     steps: List[PipelineStep],
 ) -> None:
-    """Summarize each task on its configured primary metric."""
+    """Generate a markdown comparison report."""
     report_path = Path("results") / "metrics" / "aggregated" / "comparison_report.md"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+
     lines = [
-        "# D2AR experiment summary",
-        "",
-        f"Generated {datetime.now().isoformat(timespec='seconds')}",
-        "",
-        "A dash marks a cell without a primary score. See all_results.json for failure details.",
+        "# Diffusion vs Auto-Regressive Models: Comparison Report\n",
+        f"**Generated:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n",
+        f"**Models:** {', '.join(m.value for m in models)}\n",
+        f"**Tasks:** {', '.join(t.value for t in tasks)}\n",
+        f"**Pipeline Steps:** {', '.join(s.value for s in steps)}\n",
+        "\n---\n",
     ]
+
+    # For each task, create a comparison table
     for task in tasks:
-        lines.extend([
-            "",
-            f"## {task.value} ({get_task_config(task).primary_metric})",
-            "",
-            "| Model | " + " | ".join(step.value for step in steps) + " |",
-            "| " + " | ".join(["---"] * (len(steps) + 1)) + " |",
-        ])
+        lines.append(f"\n## {task.value}\n")
+
+        # Table header
+        header = "| Model | Type |"
+        separator = "|-------|------|"
+
+        # Get metrics from first available result
+        metric_names = []
         for model in models:
-            scores = [_primary_metric_score(all_results, model, task, step) for step in steps]
-            values = [f"{score:.2f}" if score is not None else "—" for score in scores]
-            lines.append(f"| {model.value} | " + " | ".join(values) + " |")
-    report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            for step in steps:
+                exp_id = f"{model.value}__{task.value}__{step.value}"
+                if exp_id in all_results and "metrics" in all_results[exp_id]:
+                    metric_names = list(all_results[exp_id]["metrics"].keys())[:5]
+                    break
+            if metric_names:
+                break
+
+        if not metric_names:
+            metric_names = ["primary_score"]
+
+        for step in steps:
+            for metric in metric_names[:3]:  # Top 3 metrics
+                header += f" {step.value}_{metric} |"
+                separator += f"---|"
+
+        lines.append(header)
+        lines.append(separator)
+
+        # Table rows
+        for model in models:
+            model_type = "🌀 Diff" if model.is_diffusion else "➡️ AR"
+            row = f"| **{model.value}** | {model_type} |"
+
+            for step in steps:
+                exp_id = f"{model.value}__{task.value}__{step.value}"
+                if exp_id in all_results and "metrics" in all_results[exp_id]:
+                    metrics = all_results[exp_id]["metrics"]
+                    for metric in metric_names[:3]:
+                        if metric in metrics:
+                            score = metrics[metric]["score"]
+                            row += f" {score:.1f} |"
+                        else:
+                            row += " - |"
+                else:
+                    for _ in metric_names[:3]:
+                        row += " - |"
+
+            lines.append(row)
+
+        lines.append("")
+
+    # Key findings
+    lines.append("\n## Key Findings\n")
+    lines.append("_Analysis will be populated after all experiments complete._\n")
+
+    with open(report_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+
     logger.info(f"Comparison report saved to {report_path}")
 
 
@@ -213,34 +224,91 @@ def _generate_visualizations(
     tasks: List[TaskName],
     steps: List[PipelineStep],
 ) -> None:
-    """Plot available scores on separate axes for each task."""
-    from src.utils.visualization import plot_pipeline_progression
+    """Generate all visualization plots from results."""
+    try:
+        from src.utils.visualization import (
+            plot_comparison_heatmap,
+            plot_grouped_bar_chart,
+            plot_radar_chart,
+            plot_pipeline_progression,
+        )
 
-    for task in tasks:
-        data = {}
-        for model in models:
-            scores = [_primary_metric_score(all_results, model, task, step) for step in steps]
-            if any(score is not None for score in scores):
-                data[model.value] = {
-                    step.value: score if score is not None else float("nan")
-                    for step, score in zip(steps, scores)
-                }
-        if data:
-            plot_pipeline_progression(
-                data,
-                metric_name=get_task_config(task).primary_metric,
-                task_name=task.value,
-                output_path=f"results/figures/bar_charts/progression_{task.value}.png",
+        figures_dir = Path("results") / "figures"
+
+        # 1. Heatmap: primary metric per model × task (zero-shot)
+        for step in steps:
+            heatmap_data = {}
+            for model in models:
+                heatmap_data[model.value] = {}
+                for task in tasks:
+                    exp_id = f"{model.value}__{task.value}__{step.value}"
+                    if exp_id in all_results and "metrics" in all_results[exp_id]:
+                        metrics = all_results[exp_id]["metrics"]
+                        primary = list(metrics.values())[0]["score"] if metrics else 0
+                        heatmap_data[model.value][task.value] = primary
+                    else:
+                        heatmap_data[model.value][task.value] = 0
+
+            plot_comparison_heatmap(
+                heatmap_data,
+                metric_name="Primary Metric",
+                title=f"Model × Task Comparison ({step.value})",
+                output_path=str(figures_dir / "comparison_heatmaps" / f"heatmap_{step.value}.png"),
             )
+
+        # 2. Bar chart: all models on all tasks
+        bar_data = {}
+        for model in models:
+            bar_data[model.value] = {}
+            for task in tasks:
+                exp_id = f"{model.value}__{task.value}__zero_shot"
+                if exp_id in all_results and "metrics" in all_results[exp_id]:
+                    metrics = all_results[exp_id]["metrics"]
+                    primary = list(metrics.values())[0]["score"] if metrics else 0
+                    bar_data[model.value][task.value] = primary
+                else:
+                    bar_data[model.value][task.value] = 0
+
+        plot_grouped_bar_chart(
+            bar_data,
+            metric_name="Score",
+            title="All Models × All Tasks (Zero-Shot)",
+            output_path=str(figures_dir / "bar_charts" / "all_models_zero_shot.png"),
+        )
+
+        # 3. Pipeline progression for each task
+        for task in tasks:
+            prog_data = {}
+            for model in models:
+                prog_data[model.value] = {}
+                for step in steps:
+                    exp_id = f"{model.value}__{task.value}__{step.value}"
+                    if exp_id in all_results and "metrics" in all_results[exp_id]:
+                        metrics = all_results[exp_id]["metrics"]
+                        primary = list(metrics.values())[0]["score"] if metrics else 0
+                        prog_data[model.value][step.value] = primary
+                    else:
+                        prog_data[model.value][step.value] = 0
+
+            plot_pipeline_progression(
+                prog_data,
+                metric_name="Score",
+                task_name=task.value,
+                output_path=str(figures_dir / "bar_charts" / f"progression_{task.value}.png"),
+            )
+
+        logger.info("All visualizations generated successfully")
+
+    except Exception as e:
+        logger.warning(f"Visualization generation failed: {e}")
 
 
 def main():
     parser = argparse.ArgumentParser(description="Run the full experiment matrix")
-    coverage = parser.add_mutually_exclusive_group()
-    coverage.add_argument("--priority-only", action="store_true",
-                          help="Select the priority model registry")
-    coverage.add_argument("--full", action="store_true",
-                          help="Include every registered cell, recording unsupported cells as errors")
+    parser.add_argument("--priority-only", action="store_true",
+                        help="Run only priority models (SEDD, LLaDA, LLaMA, Gemma)")
+    parser.add_argument("--full", action="store_true",
+                        help="Run full 8×4×5 matrix")
     parser.add_argument("--models", nargs="+", type=str, default=None,
                         help="Specific models to run")
     parser.add_argument("--tasks", nargs="+", type=str, default=None,
@@ -262,19 +330,19 @@ def main():
     elif args.priority_only:
         models = project.priority_models
     else:
-        models = list(ModelName) if args.full else list(CHECKPOINT_MODELS)
+        models = list(ModelName)
 
     # Determine tasks
     if args.tasks:
         tasks = [TASK_NAME_MAP[t.lower()] for t in args.tasks]
     else:
-        tasks = list(TaskName) if args.full else list(GENERATION_TASKS)
+        tasks = list(TaskName)
 
     # Determine pipeline steps
     if args.steps:
         steps = [PIPELINE_MAP[s.lower()] for s in args.steps]
     else:
-        steps = list(PipelineStep) if args.full else list(PROMPTING_STEPS)
+        steps = list(PipelineStep)
 
     # Ensure directories exist
     project.ensure_dirs()

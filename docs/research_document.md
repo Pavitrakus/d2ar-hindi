@@ -1,40 +1,264 @@
-# D2AR implementation audit
+# Diffusion vs Auto-Regressive Language Models for Hindi NLP
+## Comprehensive Research Document
 
-The audit used [revision aebb3e8](https://github.com/Pavitrakus/d2ar-hindi/tree/aebb3e8ea5260e60d650cbed12f23be5bd42078a). It inspected configuration, data loading, evaluation, model wrappers, adaptation utilities, reporting, and tracked artifact history. The repository refs, GitHub releases, and Actions artifacts consulted contained no run-level predictions or metrics. Runs on external systems may exist. The audit and subsequent code changes used static inspection and did not launch inference, training, or benchmark jobs.
+This document records the original research plan. The [implementation audit](implementation_audit.md) traces the available experiment paths and artifacts.
 
-## Conditions in the registry
+**PI:** Prof. Debkanta Chakraborty (Georgia Institute of Technology / IIT Kanpur)
+**Team:** Aditya Bhatia, Tanish Anand, Pavitra Kushwaha
+**Date:** May 2026
 
-| Condition | Evidence at the audited revision | Treatment after the cleanup |
-| --- | --- | --- |
-| Zero-shot | Task template reaches each wrapper | Enabled on the selected generation paths |
-| Few-shot | Same route with up to five embedded demonstrations | Enabled on the selected generation paths |
-| Fine-tuning | Standalone routines exist. The runner uses zero-shot prompts with the loaded base model. | Runner rejects the condition |
-| Retrieval-augmented generation | A separate retrieval utility exists. The runner never builds or queries an index. | Runner rejects the condition |
-| Multi-step prompting | The runner uses zero-shot prompts and a single inference call. | Runner rejects the condition |
+---
 
-## Model roster
+## 1. Introduction & Research Motivation
 
-| Entry | Role | Integration status |
-| --- | --- | --- |
-| LLaDA 8B Instruct | Masked diffusion checkpoint | Enabled with a local progressive unmasking sampler and the checkpoint's mask token |
-| Llama 3 8B Instruct | Causal decoder | Enabled through the Transformers generation interface |
-| Gemma 2 9B IT | Causal decoder | Enabled through the Transformers generation interface |
-| Mistral 7B Instruct v0.3 | Causal decoder | Enabled through the Transformers generation interface |
-| IndicBERT v2 | Masked encoder diagnostic | Enabled through iterative mask filling. Analyze separately from causal decoders. |
-| SEDD | Discrete score-based diffusion | Held for checkpoint and sampler conformance. The legacy fallback constructed an untrained encoder. |
-| D3PM | Structured discrete diffusion | Prototype. The wrapper constructs a local model and does not load the configured checkpoint. |
-| Diffusion-LM | Continuous embedding diffusion | Prototype. The wrapper constructs a local model and does not load the configured checkpoint. |
+### 1.1 Problem Statement
 
-## Findings and corrections
+Large Language Models (LLMs) have achieved remarkable success using **auto-regressive (AR)** architectures that generate text left-to-right, one token at a time. However, recent advances in **text diffusion models** present a fundamentally different paradigm: generating all tokens simultaneously through iterative denoising.
 
-- **Condition identity.** The legacy runner could write the same zero-shot execution under three different adaptation labels. The public runner rejects those labels and checks cell eligibility before resuming existing artifacts.
-- **Data identity.** Loading or mapping errors formerly fell back to small embedded fixtures. The evaluation path now requires the configured dataset and validates extracted pairs. Two legal tasks remain gated. The legacy evaluator's uppercase substring matching could map blank or unknown predictions to the first class while retaining unmatched gold strings. A legal evaluation requires explicit outcome mapping on both sides and a reported invalid-output rate.
-- **Checkpoint identity.** In the old LLaDA path, exceptions could replace the checkpoint with a randomly initialized local backbone. The runner now surfaces load failures. The official configuration declares mask token ID `126336`, which replaces the old hard-coded fallback.
-- **Metric identity.** The standard ROUGE tokenizer discarded Devanagari letters and marks. The updated tokenizer uses case-folded NFC text and groups letters, combining marks, and numerals. Reports now look up the configured task metric. Figures plot tasks separately and omit unavailable scores. The generation evaluator omits the legacy perplexity proxy, which could be a function of output length.
-- **Artifact identity.** A raw artifact and metric artifact now share an identifier. Resume checks their pairing, schema, requested configuration, and pinned data revision. Model revisions and the runtime environment still need a run manifest.
+This project systematically investigates:
 
-## Evidence required for a model comparison
+> **Can text diffusion models match or outperform auto-regressive models for Hindi NLP tasks, and under what conditions does each paradigm excel?**
 
-A publishable empirical run should preserve a manifest with the source commit, dataset and checkpoint revisions, task split and ordered example IDs, prompt and demonstration IDs, metric versions and BLEU signature, random seeds, runtime and hardware, decoder settings, and a list of missing cells with reasons. Report each task independently and account for differences in tokenizer fertility, context truncation, output length, and decoding budgets. Record the number of examples that actually reached the scorer.
+### 1.2 Why Hindi?
 
-For legacy artifacts, preserve the originals and inspect both predictions and provenance before trusting a summary. A directory name or a pre-existing aggregate is insufficient to distinguish alternate conditions, data fixtures, and substituted weights. Keep raw legal documents and identifying material out of public release bundles. See [dataset documentation](dataset_descriptions.md).
+- Hindi is the 3rd most spoken language globally (600M+ speakers)
+- Severely under-resourced compared to English in NLP research
+- Unique challenges: Devanagari script, agglutinative morphology, word order flexibility
+- Legal NLP in Hindi is virtually unexplored
+
+### 1.3 Research Contributions
+
+1. **First comprehensive benchmark** comparing 4 diffusion models vs 4 AR models on Hindi NLP
+2. **Legal NLP in Hindi**: First application of diffusion models to Hindi legal document analysis
+3. **5-step evaluation pipeline**: From zero-shot to agentic AI, revealing how models improve with adaptation
+4. **Practical insights**: Which model paradigm to use for which Hindi NLP task
+
+---
+
+## 2. Models Under Study
+
+### 2.1 Diffusion Language Models
+
+#### 2.1.1 SEDD (Score Entropy Discrete Diffusion)
+- **Paper:** "Discrete Diffusion Modeling by Estimating the Ratios of the Data Distribution" (ICML 2024)
+- **Authors:** Aaron Lou, Chenlin Meng, Stefano Ermon (Stanford)
+- **Key Innovation:** Score entropy loss for discrete spaces
+- **Mechanism:** Learns ratios between token probabilities, generates by iteratively estimating discrete scores
+- **Parameters:** ~350M
+- **Notable:** First diffusion model to outperform GPT-2; 25-75% lower perplexity than prior diffusion methods
+
+#### 2.1.2 LLaDA (Large Language Diffusion with mAsking)
+- **Paper:** "Large Language Diffusion Models" (arXiv:2502.09992, 2025)
+- **Authors:** Renmin University of China & Ant Group
+- **Key Innovation:** Masking-based diffusion at LLM scale (8B parameters)
+- **Mechanism:** Forward = random masking, Reverse = progressive unmasking with confidence
+- **Parameters:** 8B
+- **Notable:** Competitive with LLaMA 3 8B; handles bidirectional reasoning
+
+#### 2.1.3 D3PM (Discrete Denoising Diffusion Probabilistic Models)
+- **Paper:** "Structured Denoising Diffusion Models in Discrete State-Spaces" (NeurIPS 2021)
+- **Authors:** Google Research
+- **Key Innovation:** Structured Markov transition matrices for discrete noise
+- **Mechanism:** Defines Q_t matrices (uniform/absorbing/embedding-based) for corruption and denoising
+- **Parameters:** ~110M
+- **Notable:** Formally connects diffusion models to masked language models (BERT)
+
+#### 2.1.4 DiffuseLM (Diffusion-LM)
+- **Paper:** "Diffusion-LM Improves Controllable Text Generation" (NeurIPS 2022)
+- **Authors:** Xiang Lisa Li et al.
+- **Key Innovation:** Continuous diffusion in embedding space (like image diffusion)
+- **Mechanism:** Gaussian noise in embedding space → denoise → round to nearest token
+- **Parameters:** ~100M
+- **Notable:** Supports gradient-based controllable generation via plug-and-play classifiers
+
+### 2.2 Auto-Regressive Models
+
+#### 2.2.1 LLaMA 3 8B Instruct
+- **Paper:** Meta AI (2024)
+- **Architecture:** Causal transformer with grouped query attention
+- **Parameters:** 8B
+- **Context:** 8192 tokens
+- **Notable:** Strong multilingual capabilities, instruction-tuned
+
+#### 2.2.2 Gemma 2 9B Instruct
+- **Paper:** Google DeepMind (2024)
+- **Architecture:** Causal transformer with sliding window + global attention
+- **Parameters:** 9B
+- **Context:** 8192 tokens
+- **Notable:** Excellent on Indic languages, knowledge distillation from Gemini
+
+#### 2.2.3 Mistral 7B Instruct v0.3
+- **Paper:** Mistral AI (2023)
+- **Architecture:** Causal transformer with sliding window attention
+- **Parameters:** 7B
+- **Context:** 32768 tokens
+- **Notable:** Efficient attention mechanism, strong reasoning
+
+#### 2.2.4 IndicBERT v2 (AI4Bharat)
+- **Paper:** "IndicNLPSuite" (2023)
+- **Architecture:** Masked language model (MLM)
+- **Parameters:** 278M
+- **Training:** Pre-trained on 22 Indian languages including Hindi
+- **Notable:** Best-in-class for Indic language understanding tasks
+
+---
+
+## 3. Tasks
+
+### 3.1 Language Tasks
+
+#### 3.1.1 English → Hindi Translation
+- **Dataset:** IIT Bombay English-Hindi Parallel Corpus (1.49M sentence pairs)
+- **Task Type:** Sequence-to-sequence generation
+- **Metrics:** BLEU, chrF, BERTScore, COMET
+- **Challenge:** Morphological richness, word order differences, honorific system
+
+#### 3.1.2 Hindi Text Summarization
+- **Dataset:** XL-Sum Hindi (from BBC Hindi), ILSUM
+- **Task Type:** Abstractive summarization
+- **Metrics:** ROUGE-1/2/L, BERTScore, BLEU
+- **Challenge:** Preserving factual accuracy while generating fluent summaries
+
+### 3.2 Legal Tasks
+
+#### 3.2.1 Bail Prediction
+- **Dataset:** HLDC - Hindi Legal Documents Corpus (900K+ documents from UP district courts)
+- **Task Type:** Binary classification (Grant / Reject)
+- **Metrics:** Accuracy, F1 (Macro), Precision, Recall, AUC-ROC
+- **Challenge:** Long legal documents, domain-specific vocabulary, nuanced reasoning
+
+#### 3.2.2 Judge Verdict Prediction
+- **Dataset:** HLDC + IndianBailJudgments-1200
+- **Task Type:** Multi-class classification (Convicted / Acquitted / Remanded)
+- **Metrics:** Accuracy, F1 (Macro/Weighted), Confusion Matrix
+- **Challenge:** Understanding complex legal arguments and precedents
+
+---
+
+## 4. Pipeline Steps
+
+### 4.1 Zero-Shot (Step 1)
+- Direct inference with task instruction only
+- Tests inherent multilingual knowledge
+- No Hindi-specific training examples
+
+### 4.2 Few-Shot (Step 2)
+- 5 carefully selected Hindi examples as demonstrations
+- Tests in-context learning ability
+- Same model weights, different prompting
+
+### 4.3 Fine-Tuning (Step 3)
+- **Method:** LoRA/QLoRA (4-bit quantization)
+- **Hyperparameters:** lr=2e-4, epochs=3, LoRA r=16, alpha=32
+- Task-specific training on Hindi datasets
+- Tests adaptation capability
+
+### 4.4 RAG (Step 4)
+- **Embeddings:** paraphrase-multilingual-MiniLM-L12-v2
+- **Vector Store:** FAISS
+- Retrieved Hindi documents augment model context
+- Tests knowledge retrieval and integration
+
+### 4.5 Agentic AI (Step 5)
+- Multi-step reasoning with chain-of-thought
+- Self-reflection and answer refinement
+- Tool-augmented generation
+
+---
+
+## 5. Evaluation Framework
+
+### 5.1 Generation Metrics
+
+| Metric | Description | Range | Better |
+|--------|-------------|-------|--------|
+| **BLEU** | N-gram precision (1-4 grams) | 0-100 | Higher |
+| **ROUGE-1/2/L** | Unigram/bigram/longest common subsequence recall | 0-100 | Higher |
+| **BERTScore** | Semantic similarity via contextual embeddings | 0-100 | Higher |
+| **Perplexity** | Model's uncertainty on generated text | 1-∞ | Lower |
+| **chrF** | Character-level F-score | 0-100 | Higher |
+
+### 5.2 Classification Metrics
+
+| Metric | Description | Range | Better |
+|--------|-------------|-------|--------|
+| **Accuracy** | Fraction of correct predictions | 0-100 | Higher |
+| **F1 (Macro)** | Harmonic mean of precision and recall (unweighted) | 0-100 | Higher |
+| **F1 (Weighted)** | F1 weighted by class frequency | 0-100 | Higher |
+| **Precision** | Fraction of true positives among predicted positives | 0-100 | Higher |
+| **Recall** | Fraction of true positives among actual positives | 0-100 | Higher |
+| **AUC-ROC** | Area under the receiver operating characteristic curve | 0-1 | Higher |
+
+---
+
+## 6. Experiment Matrix
+
+The full experiment matrix covers **160 experiments** (8 models × 4 tasks × 5 steps).
+
+### Priority Matrix (Current Sprint)
+
+| | Translation | Summary | Bail | Verdict |
+|---|---|---|---|---|
+| **SEDD** | ☐ 0/F/FT/R/A | ☐ 0/F/FT/R/A | ☐ 0/F/FT/R/A | ☐ 0/F/FT/R/A |
+| **LLaDA** | ☐ 0/F/FT/R/A | ☐ 0/F/FT/R/A | ☐ 0/F/FT/R/A | ☐ 0/F/FT/R/A |
+| **LLaMA** | ☐ 0/F/FT/R/A | ☐ 0/F/FT/R/A | ☐ 0/F/FT/R/A | ☐ 0/F/FT/R/A |
+| **Gemma** | ☐ 0/F/FT/R/A | ☐ 0/F/FT/R/A | ☐ 0/F/FT/R/A | ☐ 0/F/FT/R/A |
+
+### Full Matrix (Phase 2)
+
+| | Translation | Summary | Bail | Verdict |
+|---|---|---|---|---|
+| D3PM | ☐ | ☐ | ☐ | ☐ |
+| DiffuseLM | ☐ | ☐ | ☐ | ☐ |
+| Mistral | ☐ | ☐ | ☐ | ☐ |
+| IndicBERT | ☐ | ☐ | ☐ | ☐ |
+
+---
+
+## 7. Technical Details
+
+### 7.1 Diffusion vs AR: Key Architectural Differences
+
+| Aspect | Diffusion Models | Auto-Regressive Models |
+|--------|-----------------|----------------------|
+| **Generation Direction** | All tokens simultaneously | Left-to-right, one at a time |
+| **Attention** | Bidirectional (full) | Causal (unidirectional) |
+| **Training Objective** | Denoising (predict clean from noisy) | Next-token prediction |
+| **Generation Speed** | Multiple passes, but parallel per pass | Sequential, but single pass |
+| **Controllability** | Natural (via guidance) | Requires constrained decoding |
+| **Infilling** | Native support | Requires specialized training |
+| **Token Dependencies** | Global (all tokens see all) | Only left context |
+
+### 7.2 Compute setup
+
+Set site-specific cache and output paths in the local environment.
+
+---
+
+## 8. Results
+
+### 8.1 Results Tables
+
+_Results will be populated as experiments are completed._
+
+### 8.2 Key Comparisons
+
+1. **Diffusion vs AR overall:** Which paradigm performs better on average?
+2. **Task-specific:** Does diffusion excel on certain tasks (e.g., infilling-heavy)?
+3. **Pipeline progression:** How much does fine-tuning help each paradigm?
+4. **Efficiency:** Speed/quality trade-offs between paradigms
+
+---
+
+## 9. References
+
+1. Lou, A., Meng, C., & Ermon, S. (2024). "Discrete Diffusion Modeling by Estimating the Ratios of the Data Distribution." ICML 2024.
+2. Nie, S. et al. (2025). "Large Language Diffusion Models." arXiv:2502.09992.
+3. Austin, J. et al. (2021). "Structured Denoising Diffusion Models in Discrete State-Spaces." NeurIPS 2021.
+4. Li, X. L. et al. (2022). "Diffusion-LM Improves Controllable Text Generation." NeurIPS 2022.
+5. Touvron, H. et al. (2024). "LLaMA 3." Meta AI.
+6. Gemma Team (2024). "Gemma: Open Models Based on Gemini." Google DeepMind.
+7. Jiang, A. Q. et al. (2023). "Mistral 7B." Mistral AI.
+8. Kakwani, D. et al. (2023). "IndicNLPSuite." AI4Bharat.
+9. Kapoor, A. et al. (2022). "HLDC: Hindi Legal Documents Corpus." Exploration Lab.
+10. Kunchukuttan, A. et al. (2021). "IIT Bombay English-Hindi Parallel Corpus." CFILT.

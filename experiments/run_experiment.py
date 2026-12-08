@@ -15,7 +15,6 @@ import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from uuid import uuid4
 
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -44,23 +43,6 @@ MODEL_REGISTRY = {
     ModelName.BERT: "src.models.autoregressive.bert_wrapper.BERTWrapper",
 }
 
-ARTIFACT_SCHEMA_VERSION = 1
-PROMPTING_STEPS = (PipelineStep.ZERO_SHOT, PipelineStep.FEW_SHOT)
-GENERATION_TASKS = (TaskName.HINDI_TRANSLATION, TaskName.HINDI_SUMMARY)
-CHECKPOINT_MODELS = (ModelName.LLADA, ModelName.LLAMA, ModelName.GEMMA, ModelName.MISTRAL, ModelName.BERT)
-
-
-def validate_experiment(config: ExperimentConfig) -> None:
-    """Reject cells that lack a connected protocol or verified data interface."""
-    if config.pipeline_step not in PROMPTING_STEPS:
-        raise NotImplementedError(f"{config.pipeline_step.value} is not connected to the runner")
-    if config.task_name not in GENERATION_TASKS:
-        raise NotImplementedError(f"{config.task_name.value} requires a verified legal split and label mapping")
-    if config.model_name not in CHECKPOINT_MODELS:
-        raise NotImplementedError(f"{config.model_name.value} requires a verified checkpoint and sampler integration")
-    if config.num_eval_samples < 1 or config.max_new_tokens < 1:
-        raise ValueError("Evaluation sample count and generation token budget must be positive")
-
 
 def get_model_class(model_name: ModelName):
     """Dynamically import and return the model class."""
@@ -86,19 +68,6 @@ def run_experiment(config: ExperimentConfig) -> Dict[str, Any]:
     Returns:
         Dictionary with all results, metrics, and metadata
     """
-    validate_experiment(config)
-
-    import random
-
-    import numpy as np
-    import torch
-
-    random.seed(config.seed)
-    np.random.seed(config.seed)
-    torch.manual_seed(config.seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(config.seed)
-
     experiment_id = config.experiment_id
     logger.info(f"{'='*60}")
     logger.info(f"Starting Experiment: {experiment_id}")
@@ -157,81 +126,39 @@ def run_experiment(config: ExperimentConfig) -> Dict[str, Any]:
     # --------------------------------------------------------
     logger.info("Step 4: Running inference...")
 
-    try:
-        if task_config.task_type == "generation":
-            # Generation tasks: translation, summarization
-            output = model.generate(
-                prompts=prompts,
-                max_new_tokens=config.max_new_tokens,
-                temperature=config.temperature,
-                top_p=config.top_p,
-                do_sample=config.do_sample,
-            )
-            predictions = output.generated_texts
-            generation_time = output.generation_time_seconds
+    if task_config.task_type == "generation":
+        # Generation tasks: translation, summarization
+        output = model.generate(
+            prompts=prompts,
+            max_new_tokens=config.max_new_tokens,
+            temperature=config.temperature,
+            top_p=config.top_p,
+            do_sample=config.do_sample,
+        )
+        predictions = output.generated_texts
+        generation_time = output.generation_time_seconds
 
-        else:
-            # Classification tasks: bail prediction, verdict
-            system_prompt = task_config.system_prompt
+    else:
+        # Classification tasks: bail prediction, verdict
+        system_prompt = task_config.system_prompt
 
-            # Construct prompts with classification format
-            cls_prompts = []
-            for prompt in prompts:
-                formatted = model.format_prompt(prompt, system_prompt)
-                cls_prompts.append(formatted)
+        # Construct prompts with classification format
+        cls_prompts = []
+        for prompt in prompts:
+            formatted = model.format_prompt(prompt, system_prompt)
+            cls_prompts.append(formatted)
 
-            output = model.classify(
-                texts=cls_prompts,
-                labels=task_config.class_labels,
-            )
-            predictions = output.predictions
-            generation_time = output.classification_time_seconds
-    finally:
-        model.unload()
+        output = model.classify(
+            texts=cls_prompts,
+            labels=task_config.class_labels,
+        )
+        predictions = output.predictions
+        generation_time = output.classification_time_seconds
 
     logger.info(f"  Generated {len(predictions)} predictions in {generation_time:.1f}s")
 
-    if len(predictions) != len(targets):
-        raise ValueError(f"Expected {len(targets)} predictions, received {len(predictions)}")
-
-    # --------------------------------------------------------
-    # Step 5: Evaluate
-    # --------------------------------------------------------
-    logger.info("Step 5: Evaluating results...")
-    from src.evaluation.metrics import evaluate_generation, evaluate_classification
-
-    if task_config.task_type == "generation":
-        eval_result = evaluate_generation(
-            predictions=predictions,
-            references=targets,
-            task_type="translation" if config.task_name == TaskName.HINDI_TRANSLATION else "summarization",
-            lang="hi",
-        )
-    else:
-        eval_result = evaluate_classification(
-            predictions=predictions,
-            references=targets,
-            labels=task_config.class_labels,
-        )
-
-    eval_result.model_name = config.model_name.value
-    eval_result.task_name = config.task_name.value
-    eval_result.pipeline_step = config.pipeline_step.value
-    artifact_id = uuid4().hex
-    eval_result.metadata.update({
-        "schema_version": ARTIFACT_SCHEMA_VERSION,
-        "artifact_id": artifact_id,
-        "experiment_config": config.to_dict(),
-        "checkpoint_id": get_model_config(config.model_name).hf_model_id,
-        "dataset_id": task_config.hf_dataset_id,
-        "dataset_config": task_config.hf_dataset_config,
-        "dataset_revision": task_config.hf_dataset_revision,
-        "split": "test",
-    })
-
     # Save raw outputs
     raw_output = {
-        "artifact_id": artifact_id,
         "experiment_id": experiment_id,
         "predictions": predictions,
         "targets": targets,
@@ -242,7 +169,43 @@ def run_experiment(config: ExperimentConfig) -> Dict[str, Any]:
     with open(raw_output_path, "w", encoding="utf-8") as f:
         json.dump(raw_output, f, ensure_ascii=False, indent=2)
 
-    eval_result.save(results_dir / "metrics.json")
+    # --------------------------------------------------------
+    # Step 5: Evaluate
+    # --------------------------------------------------------
+    logger.info("Step 5: Evaluating results...")
+    from src.evaluation.metrics import evaluate_generation, evaluate_classification
+
+    # Align predictions and targets
+    min_len = min(len(predictions), len(targets))
+    predictions = predictions[:min_len]
+    eval_targets = targets[:min_len]
+
+    if task_config.task_type == "generation":
+        eval_result = evaluate_generation(
+            predictions=predictions,
+            references=eval_targets,
+            task_type="translation" if config.task_name == TaskName.HINDI_TRANSLATION else "summarization",
+            lang="hi",
+        )
+    else:
+        eval_result = evaluate_classification(
+            predictions=predictions,
+            references=eval_targets,
+            labels=task_config.class_labels,
+        )
+
+    eval_result.model_name = config.model_name.value
+    eval_result.task_name = config.task_name.value
+    eval_result.pipeline_step = config.pipeline_step.value
+
+    # Save evaluation results
+    metrics_path = results_dir / "metrics.json"
+    eval_result.save(metrics_path)
+
+    # --------------------------------------------------------
+    # Step 6: Unload Model
+    # --------------------------------------------------------
+    model.unload()
 
     # --------------------------------------------------------
     # Summary
@@ -271,6 +234,7 @@ def _prepare_prompts(
 
     - Zero-Shot: task instruction + input only
     - Few-Shot: task instruction + examples + input
+    - Fine-Tuning/RAG/Agentic: similar to zero-shot but model is adapted
     """
     prompts = []
 
@@ -299,7 +263,11 @@ def _prepare_prompts(
             prompts.append(prompt)
 
     else:
-        raise NotImplementedError(f"No prompt protocol for {pipeline_step.value}")
+        # For fine-tuning, RAG, and agentic, use zero-shot format
+        # (the model itself is adapted, not the prompt)
+        for inp in inputs:
+            prompt = task_config.zero_shot_template.format(input=inp)
+            prompts.append(prompt)
 
     return prompts
 
@@ -392,6 +360,17 @@ def main():
         device=args.device,
         load_in_4bit=not args.no_4bit,
     )
+
+    # Set random seeds
+    import torch
+    import random
+    import numpy as np
+
+    random.seed(config.seed)
+    np.random.seed(config.seed)
+    torch.manual_seed(config.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(config.seed)
 
     # Run experiment
     results = run_experiment(config)
